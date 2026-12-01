@@ -1,82 +1,112 @@
-# Video Web Service
+# Magento Cart Agent
 
-Flask + Apache/mod_wsgi + PostgreSQL + worker + DeepSeek.
+AI browser agent: Playwright запускает Chrome, Browser-Use подключается по CDP, DeepSeek управляет браузером.
+
+## Установка
+
+```bash
+cd Task
+./venv/bin/pip install -r requirements.txt
+```
+
+Для Chrome:
+
+```text
+--channel chrome
+```
+
+## Env
+
+Создать `.env`:
+
+```dotenv
+DEEPSEEK_API_KEY=...
+MAGENTO_CHANNEL=chrome
+MAGENTO_MODEL=deepseek-flash
+```
+
+## URL
+
+`urls.txt` — один URL на строку, `#` — комментарий.
+
+```text
+https://www.example-magento-shop.de/
+```
 
 ## Запуск
 
+Проверка Chrome/CDP:
+
 ```bash
-cp .env.example .env
-docker compose up --build
+./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --probe-only
 ```
 
-Сервис: <http://127.0.0.1:8000>  
-Сервисы: `web`, `worker`, `db`.
+Проверка detection и корзины без LLM:
 
 ```bash
-docker compose down      # остановить
-docker compose down -v   # остановить и удалить данные
+./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --cart-check
 ```
 
-## Видео
+Все URL из `urls.txt`:
 
 ```bash
-python capture_video.py --server http://127.0.0.1:8000 \
-  --process --wait-processed 60
+./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --max-steps 50 --timeout 300
 ```
 
-## Компании
-
-Импорт CSV:
+Остановиться после первого успешного checkout:
 
 ```bash
-curl -X POST http://127.0.0.1:8000/upload_companies \
-  -F "file=@companies.csv"
+./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --stop-on-success --max-steps 50 --timeout 300
 ```
 
-Форма: <http://127.0.0.1:8000/upload_companies>
+Один URL для отладки:
 
 ```bash
-curl http://127.0.0.1:8000/companies
-curl "http://127.0.0.1:8000/companies/nutrimmun%20GmbH"
-curl "http://127.0.0.1:8000/companies?status=0"
+./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --smoke-test --max-steps 50 --timeout 300
 ```
 
-Обогащение:
+## Результаты
 
-```bash
-docker compose exec web python enrich_companies.py
-docker compose exec web python enrich_companies.py --company "nutrimmun GmbH"
-docker compose exec web python enrich_companies.py --limit 1
-docker compose exec web python enrich_companies.py --status 4
-docker compose exec web python enrich_companies.py --delay 2
+По умолчанию пишется `results.json`:
+
+```json
+{
+  "url": "...",
+  "final_url": "...",
+  "platform": "Magento",
+  "cloudflare": false,
+  "status": "success",
+  "agent_success": true,
+  "cart": {
+    "found": true,
+    "in_cart": true,
+    "summary_count": 1
+  },
+  "screenshot": "checkout_screenshots/01_shop.de.png"
+}
 ```
 
 Статусы:
 
 ```text
-NULL  не обработана
-0     OK
-1     нет Impressum
-2     PARSING_FAILED
-3     адрес неполный
-4     ERROR
-5     нет website
+success
+blocked
+non_magento
+cart_not_verified
+checkout_not_reached
+failed
 ```
 
-## Token optimization
+Скриншоты checkout сохраняются в `checkout_screenshots/`.
 
-Перед отправкой текста Impressum в DeepSeek `impressum.py` применяет бюджет `MAX_TEXT_CHARS = 8000`:
+## Файлы
 
-- текст короче лимита отправляется как есть;
-- из длинных страниц удаляются boilerplate-строки (cookie, «Datenschutz», «AGB», «©», меню, языковые переключатели);
-- head-якоря (`Impressum`, `Angaben gemäß § 5 TMG/DDG`, `Anbieter`, `Diensteanbieter`) отсекают навигацию до юридического блока;
-- tail-якоря (`+49`/`0049`, VAT `DE...`, e-mail, `HRB`/`HRA`, `Amtsgericht`/`Registergericht`, `Geschäftsführer`/`Verantwortlich`) задают конец значимой части, после последнего совпадения остаётся запас `TAIL_MARGIN = 400` символов;
-- если текст всё ещё длиннее лимита, остаётся окно «начало + конец»; если якоря не найдены — отправляется исходный текст.
-
-Служебный символ `®` из текста удаляется. До и после оптимизации в лог пишутся `chars` и оценка токенов (`len(text) // 4`).
-
-## Тесты
-
-```bash
-./venv/bin/python -m pytest -q
-```
+| Файл | Роль |
+|---|---|
+| `magento_cart_agent.py` | агент, CDP, tool, CLI |
+| `js_snippets.py` | JS-скрипты |
+| `agent_prompt.txt` | prompt агента |
+| `urls.txt` | входные URL |
+| `results.json` | результаты запуска |
+| `checkout_screenshots/` | скриншоты checkout |
+| `previous_tasks/` | предыдущие задания |

@@ -1,0 +1,55 @@
+The browser is already open at:
+{{CURRENT_URL}}
+
+Preflight observation:
+- platform: {{PLATFORM}}
+- cloudflare challenge: {{CLOUDFLARE}}
+
+Your job is to operate this shop like a careful human user.
+
+1. Inspect the current page yourself.
+   Determine:
+   - whether this is Magento, Shopify, WooCommerce, Shopware, JTL, or another platform;
+   - whether Cloudflare / CAPTCHA blocks the page;
+   - whether this is a homepage, category grid, product page, cart page, or error page.
+
+2. If a Cloudflare challenge or CAPTCHA is present:
+   - report "blocked by Cloudflare";
+   - do not retry endlessly;
+   - finish with success=false.
+
+3. Close cookie/consent/age/newsletter overlays:
+   - prefer "Accept all", "Alle akzeptieren", "Alles akzeptieren";
+   - close popups and chat widgets if they block clicks;
+   - re-check overlays after every navigation.
+
+4. If this is not Magento:
+   - report the detected platform;
+   - do not fabricate a Magento cart;
+   - finish without claiming a Magento cart result.
+
+5. If this is Magento:
+   - from a product page, add the product to the cart;
+   - from a category/homepage, open a product first;
+   - select required options such as size or color when necessary.
+
+6. After clicking "Add to Cart", call verify_magento_cart as a tool/function call.
+   It is a registered tool, not Python code.
+   Do not call it like verify_magento_cart().
+   Inspect the tool result before continuing.
+
+7. If verify_magento_cart returns in_cart=false:
+   - do not claim success;
+   - report the tool result and finish with success=false.
+
+8. If in_cart=true:
+   - open the cart;
+   - click "Proceed to Checkout", "Zur Kasse", or "Checkout";
+   - reach the delivery/shipping address form;
+   - the form should contain email, name, street, ZIP, city, country, and phone;
+   - do not fill the form;
+   - scroll it into view;
+   - leave the browser on that page;
+   - finish with success=true.
+
+9. Never fill payment data. Never place an order. Never bypass CAPTCHA.

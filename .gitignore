@@ -6,13 +6,12 @@ __pycache__/
 videos.db
 videos.db-wal
 videos.db-shm
-previous_tasks/uploads/
-previous_tasks/video/
-previous_tasks/videos.db
-previous_tasks/videos.db-wal
-previous_tasks/videos.db-shm
 .env
 checkout_screenshots/
 results.json
 agent_results.json
 chrome-profile/
+extensions/
+.chrome-profile/
+address_videos/
+address_results.json

@@ -1,112 +1,108 @@
-# Magento Cart Agent
+# Запуск
 
-AI browser agent: Playwright запускает Chrome, Browser-Use подключается по CDP, DeepSeek управляет браузером.
-
-## Установка
+## 1. Зависимости
 
 ```bash
 cd Task
+python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
 ```
 
-Для Chrome:
-
-```text
---channel chrome
-```
-
-## Env
-
-Создать `.env`:
-
-```dotenv
-DEEPSEEK_API_KEY=...
-MAGENTO_CHANNEL=chrome
-MAGENTO_MODEL=deepseek-flash
-```
-
-## URL
-
-`urls.txt` — один URL на строку, `#` — комментарий.
-
-```text
-https://www.example-magento-shop.de/
-```
-
-## Запуск
-
-Проверка Chrome/CDP:
+## 2. QWFV extension
 
 ```bash
-./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --probe-only
+mkdir -p extensions
+curl -L -o /tmp/qwfv.zip https://download.qaddress.com/test/qwfv-integration-chrome-extension-1.0.0.zip
+unzip -q /tmp/qwfv.zip -d extensions
+test -f extensions/manifest.json
 ```
 
-Проверка detection и корзины без LLM:
+Если `manifest.json` лежит во вложенной папке — это тоже поддерживается.
+
+## 3. Env
 
 ```bash
-./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --cart-check
+cp .env.example .env
 ```
 
-Все URL из `urls.txt`:
+Заполнить в `.env`:
+
+```text
+DEEPSEEK_API_KEY
+DB_HOST
+DB_PORT
+DB_NAME
+DB_USER
+DB_PASSWORD
+SERVER_URL
+```
+
+## 4. PostgreSQL + web-сервис
+
+Из корня `Task/`:
+
+```bash
+docker compose -p task up -d --build
+```
+
+`-p task` нужен, чтобы использовать существующий volume с БД.
+
+Проверка:
+
+```bash
+curl 'http://127.0.0.1:8000/get_video_url?company_name=ACME%20GmbH'
+```
+
+## 5. Запуск Task 5
+
+Одна компания:
+
+```bash
+./venv/bin/python capture_address_video.py --company "nutrimmun GmbH"
+```
+
+Первые N компаний:
+
+```bash
+./venv/bin/python capture_address_video.py --limit 1
+```
+
+Все компании без видео, остановиться после первого успеха:
+
+```bash
+./venv/bin/python capture_address_video.py --stop-on-first
+```
+
+Чистый Chrome-профиль:
+
+```bash
+./venv/bin/python capture_address_video.py --fresh-profile
+```
+
+Без загрузки видео:
+
+```bash
+./venv/bin/python capture_address_video.py --company "nutrimmun GmbH" --skip-upload
+```
+
+Нужен headed-браузер с доступным display.
+
+## 6. Результат
+
+```bash
+cat address_results.json
+ls -lh address_videos/
+```
+
+Проверка БД:
+
+```bash
+docker exec task-db-1 psql -U video_user -d videos \
+  -c "select company_name,status,postcode,city,street,house_no from companies;"
+```
+
+## Task 4
 
 ```bash
 ./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --max-steps 50 --timeout 300
 ```
-
-Остановиться после первого успешного checkout:
-
-```bash
-./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --stop-on-success --max-steps 50 --timeout 300
-```
-
-Один URL для отладки:
-
-```bash
-./venv/bin/python magento_cart_agent.py --urls urls.txt --channel chrome --headless --cdp-port 0 --smoke-test --max-steps 50 --timeout 300
-```
-
-## Результаты
-
-По умолчанию пишется `results.json`:
-
-```json
-{
-  "url": "...",
-  "final_url": "...",
-  "platform": "Magento",
-  "cloudflare": false,
-  "status": "success",
-  "agent_success": true,
-  "cart": {
-    "found": true,
-    "in_cart": true,
-    "summary_count": 1
-  },
-  "screenshot": "checkout_screenshots/01_shop.de.png"
-}
-```
-
-Статусы:
-
-```text
-success
-blocked
-non_magento
-cart_not_verified
-checkout_not_reached
-failed
-```
-
-Скриншоты checkout сохраняются в `checkout_screenshots/`.
-
-## Файлы
-
-| Файл | Роль |
-|---|---|
-| `magento_cart_agent.py` | агент, CDP, tool, CLI |
-| `js_snippets.py` | JS-скрипты |
-| `agent_prompt.txt` | prompt агента |
-| `urls.txt` | входные URL |
-| `results.json` | результаты запуска |
-| `checkout_screenshots/` | скриншоты checkout |
-| `previous_tasks/` | предыдущие задания |

@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from playwright.async_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 from psycopg2.extras import RealDictCursor
 
-from address_entry import enter_postal_address, first_visible, reset_address_fields
+from address_entry import CITY_SELECTORS, COUNTRY_SELECTORS, POSTCODE_SELECTORS, STREET_SELECTORS, enter_postal_address, first_visible, reset_address_fields
 from db import CompanyStatus, connect, init_db
 from enrich_companies import process_company
 from js_snippets import DETECT_PAGE_JS, MAGENTO_CART_JS, STEALTH_JS
@@ -27,12 +27,17 @@ DEFAULT_PROFILE_DIR = "./.chrome-profile"
 DEFAULT_VIDEO_DIR = "./address_videos"
 DEFAULT_OUTPUT = "address_results.json"
 DEFAULT_TIMEOUT = 90.0
+AUTHOR_PREFIX = "Глушец"
 
 ADDRESS_FIELDS = ("postcode", "city", "street", "house_no")
 
 COOKIE_SELECTORS = [
     "button:has-text('Alle akzeptieren')",
     "button:has-text('Alles akzeptieren')",
+    "button:has-text('Alle zulassen')",
+    "button:has-text('Akzeptiere alles')",
+    "button:has-text('Auswahl erlauben')",
+    "button:has-text('Alle Cookies akzeptieren')",
     "button:has-text('Akzeptieren')",
     "button:has-text('Zustimmen')",
     "button:has-text('Einverstanden')",
@@ -40,6 +45,9 @@ COOKIE_SELECTORS = [
     "button:has-text('Accept All')",
     "button:has-text('I agree')",
     "#onetrust-accept-btn-handler",
+    "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+    "#c-p-bn",
+    "#CybotCookiebotDialogBodyButtonAccept",
     "button[aria-label='Accept all']",
     "button[aria-label='Alle akzeptieren']",
 ]
@@ -47,6 +55,8 @@ COOKIE_SELECTORS = [
 ADD_TO_CART_SELECTORS = [
     "button#product-addtocart-button",
     "button.tocart",
+    "button.addtocart",
+    "button.btn-cart",
     ".action.primary.tocart",
     "button:has-text('In den Warenkorb')",
     "button:has-text('Add to Cart')",
@@ -62,7 +72,9 @@ PRODUCT_LINK_SELECTORS = [
     "li.product a",
     ".productbox a",
     "a.product-item-photo",
+    "a.product-image",
     "a[href*='/product']",
+    "a[href$='.html']",
 ]
 
 CHECKOUT_BUTTON_SELECTORS = [
@@ -90,6 +102,11 @@ EXCLUDED_LINK_PARTS = (
     "contact",
     "newsletter",
     "blog",
+    "versand",
+    "faq",
+    "ueber-uns",
+    "geschenkidee",
+    "jubilaeum",
     "javascript:",
     "mailto:",
     "tel:",
@@ -360,12 +377,20 @@ async def product_candidates(page: Page) -> list[str]:
         for index in range(count):
             item = locator.nth(index)
             try:
-                href = await item.get_attribute("href")
+                href = await item.evaluate("el => el.href || el.getAttribute('href')")
             except Exception:
                 continue
             if not href or href in seen:
                 continue
             if href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                continue
+            try:
+                in_navigation = await item.evaluate(
+                    "el => !!el.closest('nav, header, footer, .navigation, .nav-sections, .header, .footer')"
+                )
+            except Exception:
+                in_navigation = False
+            if in_navigation:
                 continue
             lowered = href.lower()
             if any(part in lowered for part in EXCLUDED_LINK_PARTS):
@@ -382,14 +407,49 @@ async def product_candidates(page: Page) -> list[str]:
     return result
 
 
+async def on_product_page(page: Page) -> bool:
+    url = (page.url or "").lower()
+    if any(part in url for part in ("/checkout", "/cart", "/customer", "/wishlist")):
+        return False
+
+    button = await first_visible(
+        page,
+        [
+            "#product-addtocart-button",
+            "button#product-addtocart-button",
+            "form#product_addtocart_form",
+            "button.tocart",
+            "button.addtocart",
+            "button.btn-cart",
+            ".product-info-main .action.primary.tocart",
+        ],
+    )
+    return button is not None
+
+
 async def find_add_to_cart(page: Page) -> object | None:
     for selector in ADD_TO_CART_SELECTORS:
-        locator = page.locator(selector).first
-        try:
-            if await locator.count() and await locator.is_visible():
-                return locator
-        except Exception:
-            continue
+        locator = page.locator(selector)
+        count = await locator.count()
+        for index in range(min(count, 12)):
+            item = locator.nth(index)
+            try:
+                if not await item.is_visible():
+                    continue
+                if await item.evaluate(
+                    "el => !!(el.closest('.product-item, .product-item-info, li.product, .productbox, .products-grid'))"
+                ):
+                    continue
+                tabindex = await item.get_attribute("tabindex")
+                if tabindex == "-1":
+                    continue
+                await item.scroll_into_view_if_needed(timeout=3000)
+                box = await item.bounding_box()
+                if not box or box["width"] <= 0 or box["height"] <= 0:
+                    continue
+                return item
+            except Exception:
+                continue
     return None
 
 
@@ -397,20 +457,84 @@ async def choose_required_options(page: Page) -> None:
     form = page.locator("form#product_addtocart_form").first
     scope = form if await form.count() else page
 
-    selects = scope.locator("select[required], select.super-attribute-select")
+    try:
+        date_input = scope.locator("#searchdate-console").first
+        date_option = scope.locator(".add-to-cart-dropdown li[data-state='1'][data-content]").first
+        if await date_input.count() and await date_input.is_visible() and await date_option.count():
+            date_text = (await date_option.locator("[data-action='newspaper-start']").first.inner_text()).strip()
+            await date_input.click()
+            await date_input.fill(date_text)
+            await page.wait_for_timeout(500)
+            visible_option = scope.locator(".add-to-cart-dropdown li[data-state='1'][data-content]:visible").first
+            if await visible_option.count():
+                await visible_option.scroll_into_view_if_needed()
+                await visible_option.click()
+                await page.wait_for_timeout(500)
+    except Exception:
+        pass
+
+    try:
+        swatch_link = scope.locator(".configurable-swatch-list a.swatch-link").first
+        if await swatch_link.count() and await swatch_link.is_visible():
+            await swatch_link.scroll_into_view_if_needed()
+            await swatch_link.click()
+            await page.wait_for_timeout(500)
+    except Exception:
+        pass
+
+    attributes = scope.locator(".swatch-attribute")
+    for index in range(await attributes.count()):
+        attribute = attributes.nth(index)
+        try:
+            selected = attribute.locator(".swatch-attribute-selected-option").first
+            if await selected.count() and (await selected.inner_text()).strip():
+                continue
+            option = attribute.locator(".swatch-option:not(.disabled)").first
+            if await option.count() and await option.is_visible():
+                await option.scroll_into_view_if_needed()
+                await option.click()
+                await page.wait_for_timeout(500)
+        except Exception:
+            continue
+
+    selects = scope.locator("select[required], select.super-attribute-select, select.swatch-select, select.product-custom-option, select.admin__control-select")
     for index in range(await selects.count()):
         select = selects.nth(index)
         try:
-            if not await select.is_visible():
+            current = (await select.input_value()).strip()
+            if current and current != "0":
                 continue
             options = select.locator("option")
             for option_index in range(await options.count()):
                 option = options.nth(option_index)
-                value = await option.get_attribute("value")
-                if value:
-                    await select.select_option(value=value)
+                value = (await option.get_attribute("value") or "").strip()
+                disabled = await option.get_attribute("disabled")
+                if value and value != "0" and disabled is None:
+                    try:
+                        await select.select_option(value=value, timeout=3000)
+                    except Exception:
+                        await select.evaluate(
+                            """(el, value) => {
+                                el.value = value;
+                                el.dispatchEvent(new Event('change', {bubbles: true}));
+                            }""",
+                            value,
+                        )
                     await page.wait_for_timeout(300)
                     break
+        except Exception:
+            continue
+
+    text_inputs = scope.locator("input[type='text'][required], input[type='text'][aria-required='true'], input[type='text'].product-custom-option, textarea[required], textarea.product-custom-option")
+    for index in range(await text_inputs.count()):
+        field = text_inputs.nth(index)
+        try:
+            if not await field.is_visible():
+                continue
+            if (await field.input_value()).strip():
+                continue
+            await field.fill("RAL 7016")
+            await page.wait_for_timeout(200)
         except Exception:
             continue
 
@@ -423,6 +547,9 @@ async def choose_required_options(page: Page) -> None:
             if name in checked_names:
                 continue
             if await radio.is_visible() and await radio.is_enabled():
+                if await radio.is_checked():
+                    checked_names.add(name)
+                    continue
                 await radio.check()
                 checked_names.add(name)
                 await page.wait_for_timeout(250)
@@ -430,72 +557,160 @@ async def choose_required_options(page: Page) -> None:
             continue
 
 
-async def add_product_to_cart(page: Page, timeout: float) -> dict:
+async def verify_cart_page(page: Page, origin: str, timeout: float) -> dict:
+    if "/checkout/cart" not in page.url:
+        try:
+            await page.goto(origin.rstrip("/") + "/checkout/cart/", wait_until="domcontentloaded", timeout=int(min(timeout, 45) * 1000))
+            await page.wait_for_timeout(1500)
+        except Exception:
+            return {"found": False, "in_cart": False, "summary_count": 0}
+
+    try:
+        data = await page.evaluate(
+            """() => {
+                const empty = document.querySelector('.cart-empty, .block-cart-failed');
+                const rows = document.querySelectorAll('tbody.cart.item, tr.item-info, .cart-items .item, .cart.item, .cart.table-wrapper tbody tr');
+                const deleteButtons = document.querySelectorAll('a.action.action-delete, .cart.item .action-delete, a[href*="/cart/delete/"]');
+                const cartInputs = document.querySelectorAll('input[name="cart[]"], input[name="cart"]');
+                const text = (document.body?.innerText || "").slice(0, 8000);
+                return {
+                    empty: !!empty,
+                    noItemsText: /Sie haben keine Artikel im Warenkorb|Ihr Warenkorb ist leer/i.test(text),
+                    rows: rows.length,
+                    deletes: deleteButtons.length,
+                    cartInputs: cartInputs.length,
+                    text,
+                };
+            }"""
+        )
+    except Exception:
+        return {"found": False, "in_cart": False, "summary_count": 0}
+
+    text = data.get("text") or ""
+    matches = [int(value) for value in re.findall(r"(\d+)\s+Artikel", text, re.I)]
+    text_count = max(matches) if matches else 0
+    count = max(int(data.get("rows") or 0), int(data.get("deletes") or 0), int(data.get("cartInputs") or 0), text_count)
+    in_cart = count > 0 and not data.get("empty") and not data.get("noItemsText")
+    return {"found": True, "in_cart": in_cart, "summary_count": count, "items_count": count}
+
+
+async def add_product_to_cart(page: Page, timeout: float, origin: str = "", wait_ms: int = 12000) -> dict:
     button = await find_add_to_cart(page)
     if button is None:
         return {"found": False, "in_cart": False, "summary_count": 0, "reason": "no add-to-cart button"}
 
     await choose_required_options(page)
     await button.scroll_into_view_if_needed()
-    await button.click(timeout=int(timeout * 1000))
+    try:
+        await button.click(timeout=int(min(timeout, 20) * 1000))
+    except Exception as error:
+        return {"found": False, "in_cart": False, "summary_count": 0, "reason": f"add-to-cart click failed: {error}"}
+
     await page.wait_for_timeout(1500)
-    cart = await wait_for_cart(page)
+    cart = await wait_for_cart(page, timeout_ms=wait_ms)
+    if cart.get("in_cart"):
+        return cart
+
+    if origin:
+        cart = await verify_cart_page(page, origin, timeout)
+        if cart.get("in_cart"):
+            return cart
+
     return cart
 
 
 async def open_product(page: Page, timeout: float) -> bool:
-    if await find_add_to_cart(page) is not None:
+    if await on_product_page(page) and await find_add_to_cart(page) is not None:
         return True
 
-    candidates = await product_candidates(page)
+    queue = await product_candidates(page)
+    visited: set[str] = set()
+    attempts = 0
 
-    for candidate in candidates[:4]:
+    while queue and attempts < 10:
+        candidate = queue.pop(0)
+        if candidate in visited:
+            continue
+        visited.add(candidate)
+        attempts += 1
+
         try:
-            await page.goto(candidate, wait_until="domcontentloaded", timeout=int(timeout * 1000))
+            await page.goto(candidate, wait_until="domcontentloaded", timeout=int(min(timeout, 60) * 1000))
             await page.wait_for_timeout(1500)
             await close_overlays(page)
-            if await find_add_to_cart(page) is not None:
-                return True
         except Exception:
             continue
 
-    try:
-        links = await page.eval_on_selector_all(
-            "a[href]",
-            "els => els.map(e => e.href).filter(h => h && !/cart|checkout|kasse|login|account|privacy|impressum|kontakt|contact|agb|newsletter|blog/i.test(h))",
-        )
-    except Exception:
-        links = []
+        if await on_product_page(page) and await find_add_to_cart(page) is not None:
+            return True
 
-    for link in links[:6]:
+        sub_candidates = await product_candidates(page)
+        new_candidates = [item for item in sub_candidates if item not in visited and item not in queue][:20]
+        if new_candidates:
+            queue = new_candidates + queue
+
+    return False
+
+
+async def address_form_ready(page: Page) -> bool:
+    country = await first_visible(page, COUNTRY_SELECTORS)
+    postcode = await first_visible(page, POSTCODE_SELECTORS)
+    city = await first_visible(page, CITY_SELECTORS)
+    street = await first_visible(page, STREET_SELECTORS)
+    return country is not None and postcode is not None and city is not None and street is not None
+
+
+async def advance_checkout_step(page: Page) -> bool:
+    try:
+        guest_radio = page.locator("input[name='checkout_method'][value='guest']").first
+        guest_button = page.locator("#onepage-guest-register-button").first
+        if await guest_button.count() and await guest_button.is_visible():
+            if await guest_radio.count() and await guest_radio.is_visible() and not await guest_radio.is_checked():
+                await guest_radio.check()
+            await guest_button.scroll_into_view_if_needed()
+            await guest_button.click()
+            await page.wait_for_timeout(2000)
+            return True
+    except Exception:
+        pass
+
+    selectors = [
+        "button:has-text('Fortsetzen')",
+        "button:has-text('FORTSETZEN')",
+        "button:has-text('Fortfahren')",
+        "button:has-text('FORFAHREN')",
+        "button:has-text('Weiter')",
+        "button:has-text('Continue')",
+        "a:has-text('Weiter')",
+        "button:has-text('Nächster Schritt')",
+        "button:has-text('Zur Lieferadresse')",
+        "a:has-text('Als Gast zur Kasse gehen')",
+        "button:has-text('Als Gast zur Kasse gehen')",
+        "a:has-text('Continue as Guest')",
+        "button:has-text('Continue as Guest')",
+    ]
+
+    for selector in selectors:
+        locator = page.locator(selector).first
         try:
-            await page.goto(link, wait_until="domcontentloaded", timeout=int(timeout * 1000))
-            await page.wait_for_timeout(1500)
-            await close_overlays(page)
-            if await find_add_to_cart(page) is not None:
-                return True
-            for candidate in (await product_candidates(page))[:3]:
-                await page.goto(candidate, wait_until="domcontentloaded", timeout=int(timeout * 1000))
-                await page.wait_for_timeout(1500)
-                await close_overlays(page)
-                if await find_add_to_cart(page) is not None:
-                    return True
+            if not await locator.count() or not await locator.is_visible() or not await locator.is_enabled():
+                continue
+            text = (await locator.inner_text()).strip().lower()
+            if any(word in text for word in ("bestell", "kaufen", "zahlungspflichtig", "abschicken", "order", "pay now")):
+                continue
+            await locator.scroll_into_view_if_needed()
+            await locator.click(timeout=5000)
+            await page.wait_for_timeout(2500)
+            return True
         except Exception:
             continue
 
     return False
 
 
-async def address_form_ready(page: Page) -> bool:
-    country = await first_visible(page, ["form.form-shipping-address select[name='country_id']", "select[name='country_id']"])
-    postcode = await first_visible(page, ["form.form-shipping-address input[name='postcode']", "input[name='postcode']"])
-    city = await first_visible(page, ["form.form-shipping-address input[name='city']", "input[name='city']"])
-    street = await first_visible(page, ["form.form-shipping-address input[name='street[0]']", "input[name='street[0]']", "input[name='street[]']"])
-    return country is not None and postcode is not None and city is not None and street is not None
-
-
 async def wait_for_address_form(page: Page, timeout_ms: int = 45000) -> bool:
     deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+    step_attempts = 0
 
     while asyncio.get_running_loop().time() < deadline:
         if await address_form_ready(page):
@@ -520,6 +735,10 @@ async def wait_for_address_form(page: Page, timeout_ms: int = 45000) -> bool:
                         break
                 except Exception:
                     continue
+        elif step_attempts < 4:
+            if await advance_checkout_step(page):
+                step_attempts += 1
+                continue
 
         await page.wait_for_timeout(750)
 
@@ -548,6 +767,32 @@ async def go_to_checkout(page: Page, origin: str, timeout: float) -> bool:
     return await wait_for_address_form(page)
 
 
+async def retry_other_products(page: Page, web: str, origin: str, timeout: float) -> dict:
+    last = {"found": False, "in_cart": False, "summary_count": 0}
+    try:
+        await page.goto(web, wait_until="domcontentloaded", timeout=int(timeout * 1000))
+        await page.wait_for_timeout(1500)
+        await close_overlays(page)
+        candidates = await product_candidates(page)
+    except Exception:
+        return last
+
+    for candidate in candidates[1:6]:
+        try:
+            await page.goto(candidate, wait_until="domcontentloaded", timeout=int(min(timeout, 60) * 1000))
+            await page.wait_for_timeout(1500)
+            await close_overlays(page)
+            if not await on_product_page(page):
+                continue
+            last = await add_product_to_cart(page, timeout, origin, wait_ms=5000)
+            if last.get("in_cart"):
+                return last
+        except Exception:
+            continue
+
+    return last
+
+
 async def prepare_checkout(page: Page, web: str, timeout: float) -> tuple[bool, str | None, dict]:
     origin = site_origin(web)
     await page.goto(web, wait_until="domcontentloaded", timeout=int(timeout * 1000))
@@ -565,7 +810,9 @@ async def prepare_checkout(page: Page, web: str, timeout: float) -> tuple[bool, 
     if not opened:
         return False, "cart_not_verified", state
 
-    cart = await add_product_to_cart(page, timeout)
+    cart = await add_product_to_cart(page, timeout, origin)
+    if not cart.get("in_cart"):
+        cart = await retry_other_products(page, web, origin, timeout)
     if not cart.get("in_cart"):
         return False, "cart_not_verified", state
 
@@ -621,12 +868,12 @@ async def capture_company(context: BrowserContext, args, row: dict, address_info
 
         video_dir = Path(args.video_dir).expanduser().resolve()
         video_dir.mkdir(parents=True, exist_ok=True)
-        video_path = video_dir / f"{safe_filename(row['company_name'])}_{int(time.time())}.webm"
+        video_path = video_dir / f"{AUTHOR_PREFIX}_{safe_filename(row['company_name'])}_{int(time.time())}.webm"
         video_path.unlink(missing_ok=True)
 
         page = context.pages[-1]
         await page.screencast.show_actions(cursor="pointer", duration=600)
-        await page.screencast.start(path=str(video_path))
+        await page.screencast.start(path=str(video_path), size={"width": args.width, "height": args.height}, fps=25)
         recording = True
 
         entry = await enter_postal_address(page, address_info["address"])

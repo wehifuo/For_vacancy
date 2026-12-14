@@ -73,6 +73,12 @@ curl 'http://127.0.0.1:8000/get_video_url?company_name=ACME%20GmbH'
 ./venv/bin/python capture_address_video.py --stop-on-first
 ```
 
+Все домены из списка Task 5 пакетно:
+
+```bash
+./venv/bin/python run_domains.py
+```
+
 Чистый Chrome-профиль:
 
 ```bash

@@ -214,13 +214,14 @@ def normalize_url(web: str) -> str | None:
     return web
 
 
-def fetch_html(url: str, session: requests.Session | None = None) -> str:
+def fetch_page(url: str, session: requests.Session | None = None) -> tuple[str, str]:
     session = session or requests.Session()
 
     response = session.get(
         url,
         headers={
             "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
         },
         timeout=REQUEST_TIMEOUT,
@@ -230,7 +231,15 @@ def fetch_html(url: str, session: requests.Session | None = None) -> str:
     if not response.encoding or response.encoding.lower() == "iso-8859-1":
         response.encoding = response.apparent_encoding or "utf-8"
 
-    return response.text
+    return response.url, response.text
+
+
+def fetch_html(url: str, session: requests.Session | None = None) -> str:
+    return fetch_page(url, session)[1]
+
+
+def _clean_link_text(value: str) -> str:
+    return " ".join((value or "").split()).strip().lower()
 
 
 def find_impressum_url(html: str, base_url: str) -> str | None:
@@ -238,20 +247,58 @@ def find_impressum_url(html: str, base_url: str) -> str | None:
     anchors = soup.find_all("a", href=True)
 
     for anchor in anchors:
-        text = anchor.get_text(" ", strip=True).lower()
-        if text in {"impressum", "imprint"}:
+        text = _clean_link_text(anchor.get_text(" ", strip=True))
+        if text in {"impressum", "imprint", "legal notice", "rechtliche hinweise"}:
             return urljoin(base_url, anchor["href"].strip())
 
     for anchor in anchors:
         href = anchor["href"].strip()
+        lowered = href.lower()
 
-        if href.lower().startswith(("javascript:", "mailto:", "#")):
+        if lowered.startswith(("javascript:", "mailto:", "#")):
             continue
 
-        if "impressum" in href.lower() or "imprint" in href.lower():
+        if "impressum" in lowered or "imprint" in lowered:
             return urljoin(base_url, href)
 
     return None
+
+
+def find_secondary_urls(html: str, base_url: str) -> list[str]:
+    soup = _soup(html)
+    urls: list[str] = []
+    seen: set[str] = set()
+    keywords = ("kontakt", "contact", "customer-service", "kundenservice", "uber-uns", "über-uns", "ueber-uns", "about", "legal", "recht", "firmeninfo")
+
+    for anchor in soup.find_all("a", href=True):
+        href = anchor["href"].strip()
+        lowered_href = href.lower()
+
+        if lowered_href.startswith(("javascript:", "mailto:", "tel:", "#")):
+            continue
+
+        text = _clean_link_text(anchor.get_text(" ", strip=True))
+        if not any(keyword in lowered_href or keyword in text for keyword in keywords):
+            continue
+
+        url = urljoin(base_url, href)
+        if url not in seen:
+            seen.add(url)
+            urls.append(url)
+
+    return urls
+
+
+def fallback_impressum_urls(base_url: str, html: str) -> list[str]:
+    urls = find_secondary_urls(html, base_url)
+    base = base_url.rstrip("/")
+
+    for path in ("/impressum", "/impressum/", "/imprint", "/imprint/", "/legal-notice", "/kontakt", "/kontakt/", "/contact", "/contact/", "/customer-service"):
+        url = urljoin(base, path)
+        if url not in urls:
+            urls.append(url)
+
+    return urls
 
 
 def extract_visible_text(html: str) -> str:
@@ -363,6 +410,31 @@ def optimize_text(text: str, max_chars: int = MAX_TEXT_CHARS) -> str:
     return cut
 
 
+def _address_score(text: str) -> int:
+    score = 0
+    lowered = text.lower()
+
+    if "impressum" in lowered or "imprint" in lowered:
+        score = max(score, 100)
+
+    if "firmeninformation" in lowered or "anschrift" in lowered:
+        score = max(score, 90)
+
+    if re.search(r"\b\d{5}\s+[A-ZÄÖÜ][a-zäöüß-]+", text):
+        score = max(score, 85)
+
+    if re.search(r"\b\d{2}-\d{3}\s+[A-ZÄÖÜŁ][a-ząćęłńóśźż-]+", text):
+        score = max(score, 85)
+
+    if re.search(r"\b\d{3}\s?\d{2}\s+[A-ZÄÖÜ][a-zäöü-]+", text):
+        score = max(score, 85)
+
+    if re.search(r"\b[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}\b", text):
+        score = max(score, 85)
+
+    return score
+
+
 def fetch_impressum_text(web: str, session: requests.Session | None = None) -> tuple[str | None, str | None]:
     home_url = normalize_url(web)
 
@@ -370,18 +442,50 @@ def fetch_impressum_text(web: str, session: requests.Session | None = None) -> t
         return None, None
 
     session = session or requests.Session()
-    home_html = fetch_html(home_url, session)
-    impressum_url = find_impressum_url(home_html, home_url)
+    final_home_url, home_html = fetch_page(home_url, session)
+    impressum_url = find_impressum_url(home_html, final_home_url)
 
-    if not impressum_url:
-        return None, None
+    candidates: list[str] = []
+    if impressum_url:
+        candidates.append(impressum_url)
 
-    if REQUEST_DELAY_SEC > 0:
-        time.sleep(REQUEST_DELAY_SEC)
+    for candidate in fallback_impressum_urls(final_home_url, home_html):
+        if candidate not in candidates:
+            candidates.append(candidate)
 
-    impressum_html = fetch_html(impressum_url, session)
-    return impressum_url, extract_visible_text(impressum_html)
+    best: tuple[int, str, str] | None = None
 
+    for candidate in candidates:
+        if candidate != impressum_url and REQUEST_DELAY_SEC > 0:
+            time.sleep(REQUEST_DELAY_SEC)
+
+        try:
+            final_url, html = fetch_page(candidate, session)
+        except requests.RequestException:
+            continue
+
+        text = extract_visible_text(html)
+        if not text or len(text) < 80:
+            continue
+
+        score = _address_score(text)
+        if best is None or score > best[0]:
+            best = (score, final_url, text)
+
+        if candidate == impressum_url and score >= 100:
+            break
+
+    home_text = extract_visible_text(home_html)
+    home_score = _address_score(home_text) if home_text else 0
+    home_result = (home_score, final_home_url, home_text)
+
+    if home_result[0] >= 85 and (best is None or home_result[0] > best[0]):
+        best = home_result
+
+    if best is not None and best[0] >= 85:
+        return best[1], best[2]
+
+    return None, None
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Найти Impressum и сократить его текст")

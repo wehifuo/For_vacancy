@@ -15,6 +15,8 @@ COUNTRY_SELECTORS = [
     "form.form-shipping-address select[name='country_id']",
     "select[name='country_id']",
     "select[name='country']",
+    "select[name='billing[country_id]']",
+    "select[name='shipping[country_id]']",
 ]
 
 POSTCODE_SELECTORS = [
@@ -22,12 +24,16 @@ POSTCODE_SELECTORS = [
     "input[name='postcode']",
     "input[name='zip']",
     "input[name='zipcode']",
+    "input[name='billing[postcode]']",
+    "input[name='shipping[postcode]']",
 ]
 
 CITY_SELECTORS = [
     "form.form-shipping-address input[name='city']",
     "input[name='city']",
     "input[name='town']",
+    "input[name='billing[city]']",
+    "input[name='shipping[city]']",
 ]
 
 STREET_SELECTORS = [
@@ -36,6 +42,10 @@ STREET_SELECTORS = [
     "input[name='street[]']",
     "input[name='street']",
     "input[name='address1']",
+    "input[name='billing[street][]']",
+    "input[name='shipping[street][]']",
+    "input[id='billing:street1']",
+    "input[id='shipping:street1']",
 ]
 
 HOUSE_NO_SELECTORS = [
@@ -348,7 +358,7 @@ async def find_house_number_field(page: Page) -> Locator | None:
     if direct is not None:
         return direct
 
-    locator = page.locator("form.form-shipping-address input[type='text'], .checkout-shipping-address input[type='text']")
+    locator = page.locator("form.form-shipping-address input[type='text'], .checkout-shipping-address input[type='text'], input[type='text']")
 
     for index in range(await locator.count()):
         field = locator.nth(index)

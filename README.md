@@ -107,6 +107,39 @@ docker exec task-db-1 psql -U video_user -d videos \
   -c "select company_name,status,postcode,city,street,house_no from companies;"
 ```
 
+## Task 6
+
+Секрет для ссылок хранится в `.env`:
+
+```dotenv
+VIDEO_LINK_SECRET=<длинная случайная строка>
+VIDEO_BASE_URL=http://127.0.0.1:8000
+```
+
+Пересобрать и запустить стек:
+
+```bash
+docker compose -p task up -d --build
+```
+
+Сгенерировать ссылки `/watch?id=...`:
+
+```bash
+docker compose -p task exec web python make_video_links.py
+```
+
+Или локально:
+
+```bash
+./venv/bin/python make_video_links.py
+```
+
+Проверка страницы:
+
+```bash
+curl -i 'http://127.0.0.1:8000/watch?id=<token>'
+```
+
 ## Task 4
 
 ```bash

@@ -24,3 +24,12 @@ CREATE TABLE IF NOT EXISTS companies (
 
 CREATE INDEX IF NOT EXISTS idx_companies_status
     ON companies (status);
+
+ALTER TABLE companies
+    ADD COLUMN IF NOT EXISTS link_token TEXT;
+
+ALTER TABLE companies
+    ADD COLUMN IF NOT EXISTS video_opened INTEGER NOT NULL DEFAULT 0;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_companies_link_token
+    ON companies (link_token);

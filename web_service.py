@@ -1,9 +1,14 @@
+import hashlib
+import hmac
 import json
+import math
 import os
 import re
 import csv
 import io
 from pathlib import Path
+from urllib.parse import urlparse
+
 from flask import Flask, g, jsonify, request, send_from_directory, url_for, render_template_string
 from psycopg2.extras import RealDictCursor
 from db import UPLOAD_DIR, connect, init_db
@@ -39,6 +44,147 @@ def safe_filename(company_name, original_filename=""):
 
 def make_video_url(filename):
     return request.host_url.rstrip("/") + url_for("serve_media", filename=filename)
+
+
+WATCH_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ company_name }} — video</title>
+  <style>
+    body { margin: 0; padding: 24px; font-family: system-ui, -apple-system, sans-serif; background: #f5f5f5; color: #111; }
+    main { max-width: 720px; margin: 0 auto; }
+    h1 { font-size: 20px; margin: 0 0 16px; }
+    video { display: block; width: 100%; max-width: 640px; height: auto; background: #000; }
+    #endscreen { margin-top: 24px; padding: 24px; border: 1px solid #ddd; background: #fff; border-radius: 8px; text-align: center; }
+    #endscreen a { font-size: 22px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>{{ company_name }}</h1>
+    <video id="player" width="640" height="360" controls preload="metadata">
+      <source src="{{ video_url }}" type="{{ mime_type }}">
+      Your browser does not support HTML5 video.
+    </video>
+
+    <div id="endscreen" hidden>
+      <a href="https://demo.magento.qaddress.com" target="_blank" rel="noopener">
+        Try our Demo Shop
+      </a>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      var video = document.getElementById("player");
+      var endscreen = document.getElementById("endscreen");
+      var TOKEN = {{ token | tojson }};
+      var watched = 0;
+      var lastTs = null;
+
+      function startClock() {
+        if (lastTs === null) {
+          lastTs = Date.now();
+        }
+      }
+
+      function stopClock() {
+        if (lastTs !== null) {
+          watched += (Date.now() - lastTs) / 1000;
+          lastTs = null;
+        }
+      }
+
+      function report() {
+        if (watched <= 0) return;
+        var payload = JSON.stringify({
+          token: TOKEN,
+          seconds: Math.round(watched * 10) / 10
+        });
+
+        if (navigator.sendBeacon) {
+          var blob = new Blob([payload], { type: "application/json" });
+          if (navigator.sendBeacon("/watch_progress", blob)) {
+            return;
+          }
+        }
+
+        fetch("/watch_progress", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payload,
+          keepalive: true
+        }).catch(function () {});
+      }
+
+      video.addEventListener("play", startClock);
+      video.addEventListener("playing", startClock);
+      video.addEventListener("pause", stopClock);
+      video.addEventListener("seeking", stopClock);
+      video.addEventListener("waiting", stopClock);
+      video.addEventListener("seeked", function () {
+        if (!video.paused && !video.ended) {
+          startClock();
+        }
+      });
+      video.addEventListener("ended", function () {
+        stopClock();
+        report();
+        endscreen.hidden = false;
+      });
+
+      window.addEventListener("pagehide", function () {
+        stopClock();
+        report();
+      });
+      window.addEventListener("beforeunload", function () {
+        stopClock();
+        report();
+      });
+      document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "hidden") {
+          stopClock();
+          report();
+        } else if (!video.paused && !video.ended) {
+          startClock();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
+"""
+
+VIDEO_MIME_TYPES = {
+    ".webm": "video/webm",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".ogg": "video/ogg",
+    ".ogv": "video/ogg",
+    ".mov": "video/quicktime",
+}
+
+
+def watch_secret():
+    secret = (os.environ.get("VIDEO_LINK_SECRET") or "").strip()
+    if not secret:
+        raise RuntimeError("VIDEO_LINK_SECRET is not set")
+    return secret
+
+
+def make_watch_token(company_id):
+    return hmac.new(
+        watch_secret().encode("utf-8"),
+        str(company_id).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def video_mime_type(video_url):
+    suffix = Path(urlparse(video_url).path).suffix.lower()
+    return VIDEO_MIME_TYPES.get(suffix, "video/webm")
 
 
 @app.post("/upload")
@@ -316,6 +462,7 @@ COMPANY_COLUMNS = """
     street, house_no, web, status, impressum_url, legal_name,
     postal_address, handelsregister, vat_number, phone, email,
     responsible_person, raw_json,
+    link_token, video_opened,
     created_at::text AS created_at,
     updated_at::text AS updated_at
 """
@@ -361,6 +508,96 @@ def get_company(company_name):
         }), 404
 
     return jsonify(dict(row))
+
+@app.get("/watch")
+def watch_video():
+    token = (request.args.get("id") or "").strip()
+    if not token:
+        return "Missing id parameter", 400
+
+    with get_db().cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT c.company_name, v.video_url
+            FROM companies c
+            JOIN videos v ON v.company_name = c.company_name
+            WHERE c.link_token = %s
+            """,
+            (token,),
+        )
+        row = cur.fetchone()
+
+    if row is None:
+        return "Link invalid or unknown", 404
+
+    return render_template_string(
+        WATCH_PAGE,
+        company_name=row["company_name"],
+        video_url=row["video_url"],
+        mime_type=video_mime_type(row["video_url"]),
+        token=token,
+    )
+
+
+@app.post("/watch_progress")
+def watch_progress():
+    payload = request.get_json(silent=True)
+    if payload is None:
+        raw = request.get_data(as_text=True)
+        try:
+            payload = json.loads(raw) if raw else None
+        except (TypeError, ValueError):
+            payload = None
+
+    if not isinstance(payload, dict):
+        return jsonify({"error": "invalid JSON body"}), 400
+
+    token = payload.get("token")
+    seconds = payload.get("seconds")
+
+    if not isinstance(token, str) or not token.strip():
+        return jsonify({"error": "token is required"}), 400
+
+    if isinstance(seconds, bool) or seconds is None:
+        return jsonify({"error": "seconds must be a non-negative number"}), 400
+
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return jsonify({"error": "seconds must be a non-negative number"}), 400
+
+    if not math.isfinite(seconds) or seconds < 0:
+        return jsonify({"error": "seconds must be a non-negative number"}), 400
+
+    seconds = min(seconds, 86400.0)
+    token = token.strip()
+    db = get_db()
+
+    with db.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT id FROM companies WHERE link_token = %s", (token,))
+        if cur.fetchone() is None:
+            return jsonify({"error": "link invalid or unknown"}), 404
+
+        stored_seconds = min(86400, int(math.ceil(seconds)))
+
+        if stored_seconds <= 5:
+            return jsonify({"ok": True, "stored": False}), 200
+
+        cur.execute(
+            """
+            UPDATE companies
+            SET video_opened = GREATEST(video_opened, %s),
+                updated_at = NOW()
+            WHERE link_token = %s
+            RETURNING video_opened
+            """,
+            (stored_seconds, token),
+        )
+        updated = cur.fetchone()
+
+    db.commit()
+    return jsonify({"ok": True, "stored": True, "video_opened": updated["video_opened"] if updated else None}), 200
+
 
 def main():
     init_db()
